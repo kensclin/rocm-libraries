@@ -89,6 +89,14 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
     static constexpr bool kBiasPrefetch =
         kD128 && Problem::BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS &&
         !(Problem::kHasBiasGrad && Problem::kIsDeterministic);
+    // d64 elementwise bias is not on the tuned schedule, so its dQ atomics used
+    // to go out as one block after gemm_4. Defer them into the next tile's
+    // gemm_0 as the tuned schedule does (kInterleaveDQAtomics). d128 cannot
+    // afford the extra live dQ tile (spills), nor can masked deterministic
+    // d64.
+    static constexpr bool kDeferDQ =
+        kD64ReducedVgpr && Problem::BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS &&
+        !(Problem::FmhaMask::IsMasking && Problem::kIsDeterministic);
     static constexpr bool kKInLds    = kD64ReducedVgpr;
     static constexpr bool kInplaceDS = kD64ReducedVgpr || kD128BiasOrder;
     static constexpr bool kLateQdo   = kD64ReducedVgpr || kD128BiasOrder;
@@ -1013,8 +1021,8 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
 
         // dQ atomics interleaved with gemm_0 (tuned schedule only).
         constexpr bool kInterleaveDQAtomics =
-            kTunedSched && decltype(dq_dram_window)::BottomTensorView::DstInMemOp ==
-                               memory_operation_enum::atomic_add;
+            (kTunedSched || kDeferDQ) && decltype(dq_dram_window)::BottomTensorView::DstInMemOp ==
+                                             memory_operation_enum::atomic_add;
         // A linear view of the current dQ tile, rebased to the tile origin. The
         // row stride is compile-time (a row is exactly kQKHeaddim floats, padded ones
         // included -- see kPadDqAccRow; a deterministic split only moves the base), and
@@ -1456,7 +1464,7 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             {
                 tile_elementwise_inout([&raw_scale](auto& x) { x = x * raw_scale; }, dq_acc);
             }
-            if constexpr(kTunedSched)
+            if constexpr(kTunedSched || kDeferDQ)
             {
                 pending_dq       = FoldQGradForAtomic(dq_acc);
                 pending_dq_valid = true;
