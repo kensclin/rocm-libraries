@@ -184,12 +184,11 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
     static constexpr index_t kAlignmentBias = 1;
     // Variants that spill some VGPRs with the second (vector) bias path compiled
     // in keep the element-wise read only: deterministic dbias (d128 and padded
-    // hdims), stored randval, and padded masked deterministic dropout.
+    // hdims), stored randval, and masked deterministic dropout.
     static constexpr bool kBiasVecRead =
         !(kHasBiasGrad && kIsDeterministic && (kD128 || kPadHeadDimQ > 0 || kPadHeadDimV > 0)) &&
         !(FmhaDropout::IsStoreRandval) &&
-        !((kPadHeadDimQ > 0 || kPadHeadDimV > 0) && FmhaMask::IsMasking && kIsDeterministic &&
-          FmhaDropout::IsDropout);
+        !(FmhaMask::IsMasking && kIsDeterministic && FmhaDropout::IsDropout);
     static constexpr index_t kAlignmentBiasRead =
         kBiasVecRead ? Policy::template GetAlignmentBias<Problem>() : 1;
 
