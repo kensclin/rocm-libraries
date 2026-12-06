@@ -70,9 +70,22 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
         (Policy::template kD64TwoBlocks<Problem> && Problem::kBlockPerCu == -1)
             ? 2
             : Problem::kBlockPerCu;
+    // headdim 128 stays at one block per CU (VGPRs ~900-1000), so the d64
+    // VGPR reductions buy nothing there; only targeted reorderings that
+    // measured faster are applied:
+    // - elementwise bias: in-place dS and late Q/dO, which keeps the next
+    //   tile's operand loads from competing with the bias load/shuffle.
+    // - masked, non-bias: V kept in VGPRs instead of re-read from LDS.
+    static constexpr bool kD128 =
+        BlockFmhaShape::kQKHeaddim == 128 && BlockFmhaShape::kVHeaddim == 128;
+    static constexpr bool kD128BiasOrder =
+        kD128 && Problem::BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS;
+    static constexpr bool kD128VInReg =
+        kD128 && Problem::FmhaMask::IsMasking &&
+        Problem::BiasEnum != BlockAttentionBiasEnum::ELEMENTWISE_BIAS;
     static constexpr bool kKInLds    = kD64ReducedVgpr;
-    static constexpr bool kInplaceDS = kD64ReducedVgpr;
-    static constexpr bool kLateQdo   = kD64ReducedVgpr;
+    static constexpr bool kInplaceDS = kD64ReducedVgpr || kD128BiasOrder;
+    static constexpr bool kLateQdo   = kD64ReducedVgpr || kD128BiasOrder;
     // Raise wave priority around the WMMA-heavy gemms so the co-resident
     // wave's VALU/LDS work fills the gaps. Measured as a win only for
     // unmasked dropout (slight loss on masked variants), and only meaningful
@@ -96,10 +109,11 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
     // applies when V headdim is 64 but QK headdim is not.
     static constexpr index_t kVNonResidentMinHeaddimNoMask = 64;
     static constexpr bool kVNonResident =
-        kD64ReducedVgpr ||
-        ((kM0 >= kVNonResidentMinM0) &&
-         (BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddim ||
-          (!FmhaMask::IsMasking && BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddimNoMask)));
+        !kD128VInReg &&
+        (kD64ReducedVgpr ||
+         ((kM0 >= kVNonResidentMinM0) &&
+          (BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddim ||
+           (!FmhaMask::IsMasking && BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddimNoMask))));
     static constexpr index_t kN0        = BlockFmhaShape::kN0;
     static constexpr index_t kK0        = BlockFmhaShape::kK0;
     static constexpr index_t kK1        = BlockFmhaShape::kK1;
@@ -156,7 +170,15 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
         kPadHeadDimQ ? kPadHeadDimQ : Policy::template GetAlignmentKGrad<Problem>();
     static constexpr index_t kAlignmentVGrad =
         kPadHeadDimV ? kPadHeadDimV : Policy::template GetAlignmentVGrad<Problem>();
-    static constexpr index_t kAlignmentBias = 1;
+    // dBias is still stored element-wise (kAlignmentBias), but the bias tile is
+    // read with vector loads (kAlignmentBiasRead): the element-wise read was
+    // ~65% of the loop as global-load wait. A vector that crosses seqlen_k reads
+    // into the next row or past the buffer; those columns only exist in the
+    // last K tile, which is always an edge tile (IsEdgeTile is true once the
+    // tile passes x_total), and the per-pixel mask after the bias add sets
+    // them to -inf, so whatever was read there never reaches P or dS.
+    static constexpr index_t kAlignmentBias     = 1;
+    static constexpr index_t kAlignmentBiasRead = Policy::template GetAlignmentBias<Problem>();
 
     static constexpr const char* name = "tdm_kr_ktr";
 
@@ -949,6 +971,22 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             }
         };
 
+        // d128 elementwise bias: software-pipeline the bias global load one Q
+        // tile ahead so its latency hides behind the rest of the iteration.
+        // Not for dbias + deterministic + dropout, which spills with it.
+        constexpr bool kBiasPrefetch =
+            kD128 && BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS &&
+            !(kHasBiasGrad && kIsDeterministic && FmhaDropout::IsDropout);
+        auto bias_pf_tile = [&]() {
+            if constexpr(kBiasPrefetch)
+            {
+                auto t = load_tile(bias_dram_window);
+                move_tile_window(bias_dram_window, {kM0, 0});
+                return t;
+            }
+            else
+                return 0;
+        }();
         auto pending_dq = make_static_distributed_tensor<AccDataType>(
             Policy::template MakeQGradStoreBlockDistribution<Problem>());
         clear_tile(pending_dq);
@@ -1081,10 +1119,21 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             // STAGE 2, Scale, Add bias, Mask, Softmax, Dropout
             if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
             {
-                const auto bias_tile    = load_tile(bias_dram_window);
+                const auto bias_tile = [&]() {
+                    if constexpr(kBiasPrefetch)
+                        return bias_pf_tile;
+                    else
+                        return load_tile(bias_dram_window);
+                }();
                 auto shuffled_bias_tile = make_static_distributed_tensor<BiasDataType>(
                     Policy::template MakeShuffledBiasTileDistribution<Problem>());
                 shuffle_tile(shuffled_bias_tile, bias_tile);
+                if constexpr(kBiasPrefetch)
+                {
+                    // Next tile's bias. After the last tile this reads past the
+                    // Q range, which the tensor view bounds; the value is unused.
+                    bias_pf_tile = load_tile(bias_dram_window);
+                }
                 // SGrad and Bias use the same address in LDS, finish loading ds on the previous
                 // iteration to reuse LDS.
                 block_sync_lds();
@@ -1565,7 +1614,12 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
         // STAGE 2, Scale, Add bias, Mask, Softmax, Dropout
         if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
         {
-            const auto bias_tile    = load_tile(bias_dram_window);
+            const auto bias_tile = [&]() {
+                if constexpr(kBiasPrefetch)
+                    return bias_pf_tile;
+                else
+                    return load_tile(bias_dram_window);
+            }();
             auto shuffled_bias_tile = make_static_distributed_tensor<BiasDataType>(
                 Policy::template MakeShuffledBiasTileDistribution<Problem>());
             shuffle_tile(shuffled_bias_tile, bias_tile);

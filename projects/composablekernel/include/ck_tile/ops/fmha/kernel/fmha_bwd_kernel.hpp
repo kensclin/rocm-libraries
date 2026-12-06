@@ -74,6 +74,20 @@ struct fmha_bwd_persistent_workers_per_cu<P, std::void_t<decltype(P::kPersistent
     static constexpr index_t value = P::kPersistentWorkersPerCu;
 };
 
+// Vector width for reading the elementwise bias. Pipelines that store dBias
+// element-wise but read bias vectorized expose kAlignmentBiasRead; the others
+// use kAlignmentBias for both.
+template <typename P, typename = void>
+struct fmha_bwd_bias_read_alignment
+{
+    static constexpr index_t value = P::kAlignmentBias;
+};
+template <typename P>
+struct fmha_bwd_bias_read_alignment<P, std::void_t<decltype(P::kAlignmentBiasRead)>>
+{
+    static constexpr index_t value = P::kAlignmentBiasRead;
+};
+
 template <typename P, typename = void>
 struct fmha_bwd_pad_dq_acc_row
 {
@@ -2081,7 +2095,7 @@ struct FmhaBwdDQDKDVKernel
                         bias_ptr,
                         make_tuple(kargs.seqlen_q, kargs.seqlen_k),
                         make_tuple(kargs.stride_bias, 1),
-                        number<FmhaPipeline::kAlignmentBias>{},
+                        number<fmha_bwd_bias_read_alignment<FmhaPipeline>::value>{},
                         number<1>{});
 
                     return pad_tensor_view(
