@@ -2312,8 +2312,9 @@ struct FmhaBwdDQDKDVKernel
                 if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS &&
                              kBiasReadVec > 1)
                 {
-                    // Row starts must be vector aligned too: the head/batch offsets
-                    // (batch_offset_bias is query_start * stride_bias in group mode).
+                    // Row starts must be vector aligned too: base pointer, head
+                    // stride and batch offset (batch_stride_bias in batch mode;
+                    // implied by stride_bias in group mode).
                     const bool vec_ok = kargs.seqlen_k % kBiasReadVec == 0 &&
                                         kargs.stride_bias % kBiasReadVec == 0 &&
                                         kargs.nhead_stride_bias % kBiasReadVec == 0 &&
