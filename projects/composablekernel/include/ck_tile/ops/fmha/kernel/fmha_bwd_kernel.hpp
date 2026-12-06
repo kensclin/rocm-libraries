@@ -2082,7 +2082,16 @@ struct FmhaBwdDQDKDVKernel
         /// following copy capture of the 'i_nhead' if in C++20
         constexpr auto bias_dram_window_lengths =
             make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN0>{});
-        const auto bias_dram_window = [&, i_nhead_ = i_nhead]() {
+        // The bias tile may be read with vectors of kBiasReadVec elements. A vector
+        // that starts before seqlen_k but crosses it is still issued; on the last
+        // row of the view its tail is past the buffer end, and the hardware range
+        // check then zeroes the whole vector, valid elements included. So the
+        // vector read is only used when every row starts vector aligned and
+        // seqlen_k is a multiple of the vector (no vector crosses a row end);
+        // otherwise the pipeline runs with an element-wise bias read (see the
+        // dispatch below).
+        constexpr index_t kBiasReadVec = fmha_bwd_bias_read_alignment<FmhaPipeline>::value;
+        auto make_bias_dram_window     = [&, i_nhead_ = i_nhead](auto read_vec) {
             if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
             {
                 const BiasDataType* bias_ptr =
@@ -2095,7 +2104,7 @@ struct FmhaBwdDQDKDVKernel
                         bias_ptr,
                         make_tuple(kargs.seqlen_q, kargs.seqlen_k),
                         make_tuple(kargs.stride_bias, 1),
-                        number<fmha_bwd_bias_read_alignment<FmhaPipeline>::value>{},
+                        read_vec,
                         number<1>{});
 
                     return pad_tensor_view(
@@ -2106,9 +2115,10 @@ struct FmhaBwdDQDKDVKernel
             }
             else
             {
+                ignore = read_vec;
                 return make_null_tile_window(bias_dram_window_lengths);
             }
-        }();
+        };
 
         auto dbias_dram_window = [&, i_nhead_ = i_nhead]() {
             if constexpr(kHasBiasGrad)
@@ -2278,24 +2288,49 @@ struct FmhaBwdDQDKDVKernel
             {i_n0, 0});
         if constexpr(!kUseQrQtrDorPipeline)
         {
-            auto [dk_acc_tile, dv_acc_tile] = FmhaPipeline{}(smem_ptr,
-                                                             q_dram_window,
-                                                             k_dram_window,
-                                                             v_dram_window,
-                                                             bias_dram_window,
-                                                             randval_dram_window,
-                                                             do_dram_window,
-                                                             lse_dram_window,
-                                                             d_dram_window,
-                                                             dq_dram_window,
-                                                             dbias_dram_window,
-                                                             mask,
-                                                             position_encoding,
-                                                             kargs.raw_scale,
-                                                             kargs.scale,
-                                                             rp_undrop,
-                                                             scale_rp_undrop,
-                                                             dropout);
+            auto run_pipeline = [&](const auto& bias_dram_window) {
+                return FmhaPipeline{}(smem_ptr,
+                                      q_dram_window,
+                                      k_dram_window,
+                                      v_dram_window,
+                                      bias_dram_window,
+                                      randval_dram_window,
+                                      do_dram_window,
+                                      lse_dram_window,
+                                      d_dram_window,
+                                      dq_dram_window,
+                                      dbias_dram_window,
+                                      mask,
+                                      position_encoding,
+                                      kargs.raw_scale,
+                                      kargs.scale,
+                                      rp_undrop,
+                                      scale_rp_undrop,
+                                      dropout);
+            };
+            auto [dk_acc_tile, dv_acc_tile] = [&]() {
+                if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS &&
+                             kBiasReadVec > 1)
+                {
+                    // Row starts must be vector aligned too: the head/batch offsets
+                    // (batch_offset_bias is query_start * stride_bias in group mode).
+                    const bool vec_ok = kargs.seqlen_k % kBiasReadVec == 0 &&
+                                        kargs.stride_bias % kBiasReadVec == 0 &&
+                                        kargs.nhead_stride_bias % kBiasReadVec == 0 &&
+                                        batch_offset_bias % kBiasReadVec == 0 &&
+                                        reinterpret_cast<uintptr_t>(kargs.bias_ptr) %
+                                                (kBiasReadVec * sizeof(BiasDataType)) ==
+                                            0;
+                    if(vec_ok)
+                        return run_pipeline(make_bias_dram_window(number<kBiasReadVec>{}));
+                    else
+                        return run_pipeline(make_bias_dram_window(number<1>{}));
+                }
+                else
+                {
+                    return run_pipeline(make_bias_dram_window(number<kBiasReadVec>{}));
+                }
+            }();
 
 #if defined(__gfx11__) || defined(__gfx12__) || defined(__gfx117__)
             // Workaround for a compiler bug (SWDEV-559729): v_wmma instructions can be incorrectly
@@ -2336,6 +2371,7 @@ struct FmhaBwdDQDKDVKernel
         }
         else
         {
+            const auto bias_dram_window = make_bias_dram_window(number<kBiasReadVec>{});
             FmhaPipeline{}(smem_ptr,
                            q_dram_window,
                            k_dram_window,

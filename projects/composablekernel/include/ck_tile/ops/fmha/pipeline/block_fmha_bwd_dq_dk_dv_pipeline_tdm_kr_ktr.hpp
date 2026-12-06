@@ -83,6 +83,12 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
     static constexpr bool kD128VInReg =
         kD128 && Problem::FmhaMask::IsMasking &&
         Problem::BiasEnum != BlockAttentionBiasEnum::ELEMENTWISE_BIAS;
+    // d128 elementwise bias: software-pipeline the bias global load one Q tile
+    // ahead so its latency hides behind the rest of the iteration. Not for
+    // deterministic dbias, which spills with it.
+    static constexpr bool kBiasPrefetch =
+        kD128 && Problem::BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS &&
+        !(Problem::kHasBiasGrad && Problem::kIsDeterministic);
     static constexpr bool kKInLds    = kD64ReducedVgpr;
     static constexpr bool kInplaceDS = kD64ReducedVgpr || kD128BiasOrder;
     static constexpr bool kLateQdo   = kD64ReducedVgpr || kD128BiasOrder;
@@ -171,14 +177,21 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
     static constexpr index_t kAlignmentVGrad =
         kPadHeadDimV ? kPadHeadDimV : Policy::template GetAlignmentVGrad<Problem>();
     // dBias is still stored element-wise (kAlignmentBias), but the bias tile is
-    // read with vector loads (kAlignmentBiasRead): the element-wise read was
-    // ~65% of the loop as global-load wait. A vector that crosses seqlen_k reads
-    // into the next row or past the buffer; those columns only exist in the
-    // last K tile, which is always an edge tile (IsEdgeTile is true once the
-    // tile passes x_total), and the per-pixel mask after the bias add sets
-    // them to -inf, so whatever was read there never reaches P or dS.
-    static constexpr index_t kAlignmentBias     = 1;
-    static constexpr index_t kAlignmentBiasRead = Policy::template GetAlignmentBias<Problem>();
+    // read with vector loads (kAlignmentBiasRead) when the kernel finds the
+    // rows vector aligned and seqlen_k a multiple of the vector; the
+    // element-wise read was ~65% of the loop as global-load wait. Otherwise the
+    // kernel passes an element-wise bias window (see FmhaBwdDQDKDVKernel).
+    static constexpr index_t kAlignmentBias = 1;
+    // Variants that spill some VGPRs with the second (vector) bias path compiled
+    // in keep the element-wise read only: deterministic dbias (d128 and padded
+    // hdims), stored randval, and padded masked deterministic dropout.
+    static constexpr bool kBiasVecRead =
+        !(kHasBiasGrad && kIsDeterministic && (kD128 || kPadHeadDimQ > 0 || kPadHeadDimV > 0)) &&
+        !(FmhaDropout::IsStoreRandval) &&
+        !((kPadHeadDimQ > 0 || kPadHeadDimV > 0) && FmhaMask::IsMasking && kIsDeterministic &&
+          FmhaDropout::IsDropout);
+    static constexpr index_t kAlignmentBiasRead =
+        kBiasVecRead ? Policy::template GetAlignmentBias<Problem>() : 1;
 
     static constexpr const char* name = "tdm_kr_ktr";
 
@@ -971,12 +984,7 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             }
         };
 
-        // d128 elementwise bias: software-pipeline the bias global load one Q
-        // tile ahead so its latency hides behind the rest of the iteration.
-        // Not for dbias + deterministic + dropout, which spills with it.
-        constexpr bool kBiasPrefetch =
-            kD128 && BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS &&
-            !(kHasBiasGrad && kIsDeterministic && FmhaDropout::IsDropout);
+        // bias_pf_tile is a placeholder int when kBiasPrefetch is off.
         auto bias_pf_tile = [&]() {
             if constexpr(kBiasPrefetch)
             {
@@ -1130,8 +1138,8 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                 shuffle_tile(shuffled_bias_tile, bias_tile);
                 if constexpr(kBiasPrefetch)
                 {
-                    // Next tile's bias. After the last tile this reads past the
-                    // Q range, which the tensor view bounds; the value is unused.
+                    // Next tile's bias; the last hot iteration prefetches the
+                    // tail's tile and the tail itself does not prefetch.
                     bias_pf_tile = load_tile(bias_dram_window);
                 }
                 // SGrad and Bias use the same address in LDS, finish loading ds on the previous
