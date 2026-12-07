@@ -811,9 +811,18 @@ struct BlockDropoutBwd<true, IsWG32_, IsStoreRandval_>
             return randval_dist_generated;
         };
 
+        // Element k of the per-thread random bytes is dropped iff byte k > p_undrop. Instead of
+        // unpacking each byte, compare a 16-bit half whose high byte is byte k: byte > t is
+        // equivalent to (byte << 8 | any) > (t << 8 | 0xff). Bytes 1 and 3 already sit in the
+        // high byte of the low and high halves of their word; bytes 0 and 2 get there with one
+        // byte swap (v_perm) per word. The resulting mask is bit-identical to the per-byte
+        // compare. Not used with stored randval (those variants are at the VGPR limit).
+        const uint16_t drop_thr16 =
+            static_cast<uint16_t>((static_cast<uint32_t>(p_undrop_in_uint8_t) << 8) | 0xffu);
         static_for<0, kNPerBlock / kNPerStep, 1>{}([&](auto i_n0) {
             static_for<0, kMPerBlock / kMPerStep, 1>{}([&](auto i_m0) {
                 const auto randval = generate_randval(i_m0, i_n0);
+                const auto& rbuf   = randval.get_thread_buffer();
                 // Drop values of P based on the generated probabilities, negative sign is used to
                 // distinguish such values later in bwd pipeline.
                 constexpr auto randval_spans = decltype(randval)::get_distributed_spans();
@@ -827,9 +836,37 @@ struct BlockDropoutBwd<true, IsWG32_, IsStoreRandval_>
                                                    idx0.impl_.template at<2>()>{};
                         constexpr auto p_idx1 = tile_distributed_index<i_n0>{};
                         constexpr auto p_idx  = ck_tile::make_tuple(p_idx0, p_idx1);
-                        p_compute(p_idx)      = randval[r_idx] <= p_undrop_in_uint8_t
-                                                    ? p_compute[p_idx]
-                                                    : -p_compute[p_idx];
+                        constexpr index_t r_off =
+                            decltype(randval)::get_tile_distribution()
+                                .get_ys_to_d_descriptor()
+                                .calculate_offset(
+                                    decltype(randval)::get_tile_distribution()
+                                        .get_y_indices_from_distributed_indices(r_idx));
+                        constexpr index_t w_off = r_off / 4 * 4;
+                        const uint32_t word     = uint32_t(rbuf[number<w_off + 0>{}]) |
+                                              (uint32_t(rbuf[number<w_off + 1>{}]) << 8) |
+                                              (uint32_t(rbuf[number<w_off + 2>{}]) << 16) |
+                                              (uint32_t(rbuf[number<w_off + 3>{}]) << 24);
+                        // Swap bytes within each 16-bit half so that bytes 0/2 land in the
+                        // high byte (one v_perm per word, shared by both elements).
+#if defined(__HIP_DEVICE_COMPILE__)
+                        const uint32_t hw =
+                            r_off % 2 == 0 ? __builtin_amdgcn_perm(word, word, 0x02030001u) : word;
+#else
+                        const uint32_t hw =
+                            r_off % 2 == 0
+                                ? ((word >> 8) & 0x00ff00ffu) | ((word << 8) & 0xff00ff00u)
+                                : word;
+#endif
+                        const uint16_t half =
+                            static_cast<uint16_t>(hw >> (r_off % 4 >= 2 ? 16 : 0));
+                        if constexpr(!IsStoreRandval)
+                            p_compute(p_idx) =
+                                half > drop_thr16 ? -p_compute[p_idx] : p_compute[p_idx];
+                        else
+                            p_compute(p_idx) = randval[r_idx] <= p_undrop_in_uint8_t
+                                                   ? p_compute[p_idx]
+                                                   : -p_compute[p_idx];
                     });
                 });
                 // save to Global
