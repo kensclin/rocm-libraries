@@ -145,6 +145,14 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
     static constexpr bool kIsDeterministic = Problem::kIsDeterministic;
     static constexpr bool kUseTrLoad       = Problem::kUseTrLoad;
 
+    // Compare-free dropout dS (see STAGE 5). Restricted to the variants where it does
+    // not cause VGPR spills on ROCm 10.2/10.3 (d64, bias/alibi, stored randval and masked
+    // deterministic d128 already sit at the VGPR limit); the others keep compare + select.
+    static constexpr bool kSelectFreeDropoutDS =
+        FmhaDropout::IsDropout && !FmhaDropout::IsStoreRandval &&
+        BiasEnum == BlockAttentionBiasEnum::NO_BIAS && kQKHeaddim > 64 &&
+        !(FmhaMask::IsMasking && kIsDeterministic);
+
     // Elementwise bias stays out: its LDS tile aliases the double-buffered dS.
     static constexpr bool kTunedShape =
         (BlockFmhaShape::kM0 == 64 && BlockFmhaShape::kN0 == 128 &&
@@ -1243,7 +1251,14 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                 if constexpr(FmhaDropout::IsDropout)
                 {
                     return tile_elementwise_in(
-                        [](const auto& x) { return type_convert<GemmDataType>(x > 0.f ? x : 0.f); },
+                        [](const auto& x) {
+                            // max() instead of compare + select; the stored-randval variants
+                            // keep the select (one of them spills with max on ROCm 10.3).
+                            if constexpr(FmhaDropout::IsStoreRandval)
+                                return type_convert<GemmDataType>(x > 0.f ? x : 0.f);
+                            else
+                                return type_convert<GemmDataType>(__builtin_fmaxf(x, 0.f));
+                        },
                         p);
                 }
                 else
@@ -1315,10 +1330,22 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                 constexpr auto i_idx = make_tuple(idx0);
                 sweep_tile_span(ds_spans[number<1>{}], [&](auto idx1) {
                     constexpr auto i_j_idx = make_tuple(idx0, idx1);
-                    bool undrop_flag       = p[i_j_idx] >= 0;
-                    ds(i_j_idx)            = p[i_j_idx] * (!FmhaDropout::IsDropout || undrop_flag
-                                                               ? (dp_acc[i_j_idx] - d[i_idx])
-                                                               : d[i_idx]);
+                    if constexpr(kSelectFreeDropoutDS)
+                    {
+                        // Dropped elements carry -P: dS = max(P, 0) * dP - |P| * D gives
+                        // P * (dP - D) when kept and -|P| * D when dropped, without a compare.
+                        const float pv = p[i_j_idx];
+                        ds(i_j_idx)    = __builtin_fmaf(__builtin_fabsf(pv),
+                                                     -d[i_idx],
+                                                     __builtin_fmaxf(pv, 0.f) * dp_acc[i_j_idx]);
+                    }
+                    else
+                    {
+                        bool undrop_flag = p[i_j_idx] >= 0;
+                        ds(i_j_idx)      = p[i_j_idx] * (!FmhaDropout::IsDropout || undrop_flag
+                                                             ? (dp_acc[i_j_idx] - d[i_idx])
+                                                             : d[i_idx]);
+                    }
                 });
             });
 
@@ -1727,7 +1754,13 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             if constexpr(FmhaDropout::IsDropout)
             {
                 return tile_elementwise_in(
-                    [](const auto& x) { return type_convert<GemmDataType>(x > 0.f ? x : 0.f); }, p);
+                    [](const auto& x) {
+                        if constexpr(FmhaDropout::IsStoreRandval)
+                            return type_convert<GemmDataType>(x > 0.f ? x : 0.f);
+                        else
+                            return type_convert<GemmDataType>(__builtin_fmaxf(x, 0.f));
+                    },
+                    p);
             }
             else
             {
@@ -1776,10 +1809,21 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             constexpr auto i_idx = make_tuple(idx0);
             sweep_tile_span(ds_spans[number<1>{}], [&](auto idx1) {
                 constexpr auto i_j_idx = make_tuple(idx0, idx1);
-                bool undrop_flag       = p[i_j_idx] >= 0;
-                ds(i_j_idx)            = p[i_j_idx] * (!FmhaDropout::IsDropout || undrop_flag
-                                                           ? (dp_acc[i_j_idx] - d[i_idx])
-                                                           : d[i_idx]);
+                if constexpr(kSelectFreeDropoutDS)
+                {
+                    // Dropped elements carry -P: dS = max(P, 0) * dP - |P| * D gives
+                    // P * (dP - D) when kept and -|P| * D when dropped, without a compare.
+                    const float pv = p[i_j_idx];
+                    ds(i_j_idx)    = __builtin_fmaf(
+                        __builtin_fabsf(pv), -d[i_idx], __builtin_fmaxf(pv, 0.f) * dp_acc[i_j_idx]);
+                }
+                else
+                {
+                    bool undrop_flag = p[i_j_idx] >= 0;
+                    ds(i_j_idx)      = p[i_j_idx] * (!FmhaDropout::IsDropout || undrop_flag
+                                                         ? (dp_acc[i_j_idx] - d[i_idx])
+                                                         : d[i_idx]);
+                }
             });
         });
 
